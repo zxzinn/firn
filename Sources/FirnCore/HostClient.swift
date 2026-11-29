@@ -70,6 +70,8 @@ public struct HostProcessMetrics: Codable, Sendable, Equatable {
         proc.standardOutput = pipe
         proc.standardError = FileHandle.nullDevice
         guard (try? proc.run()) != nil else { return (0, 0) }
+        try? pipe.fileHandleForWriting.close()
+        defer { try? pipe.fileHandleForReading.close() }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         proc.waitUntilExit()
         guard let text = String(data: data, encoding: .utf8) else { return (0, 0) }

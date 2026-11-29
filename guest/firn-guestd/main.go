@@ -137,7 +137,7 @@ func buildControlMuxWithManagers(
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "vmMemory": ParseMeminfo(engine.meminfoPath)})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "vmMemory": engine.vmMemoryInfo()})
 	})
 
 	mux.HandleFunc("/proxy-config", func(w http.ResponseWriter, r *http.Request) {

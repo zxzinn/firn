@@ -58,7 +58,7 @@ func NewDockerClient(socketPath string) *DockerClient {
 		},
 		dfClient: &http.Client{
 			Transport: transport,
-			Timeout:   45 * time.Second,
+			Timeout:   120 * time.Second,
 		},
 	}
 }
@@ -338,13 +338,16 @@ func (d *DockerClient) StreamContainerEvents(ctx context.Context, onEvent func()
 }
 
 type VMMemoryInfo struct {
-	TotalBytes     uint64 `json:"totalBytes"`
-	FreeBytes      uint64 `json:"freeBytes"`
-	AvailableBytes uint64 `json:"availableBytes"`
-	CachedBytes    uint64 `json:"cachedBytes"`
-	SwapTotalBytes uint64 `json:"swapTotalBytes"`
-	SwapFreeBytes  uint64 `json:"swapFreeBytes"`
-	SwapUsedBytes  uint64 `json:"swapUsedBytes"`
+	TotalBytes           uint64 `json:"totalBytes"`
+	FreeBytes            uint64 `json:"freeBytes"`
+	AvailableBytes       uint64 `json:"availableBytes"`
+	CachedBytes          uint64 `json:"cachedBytes"`
+	SwapTotalBytes       uint64 `json:"swapTotalBytes"`
+	SwapFreeBytes        uint64 `json:"swapFreeBytes"`
+	SwapUsedBytes        uint64 `json:"swapUsedBytes"`
+	BalloonInflatedBytes uint64 `json:"balloonInflatedBytes,omitempty"`
+	AnonBytes            uint64 `json:"anonBytes,omitempty"`
+	SlabReclaimableBytes uint64 `json:"slabReclaimableBytes,omitempty"`
 }
 
 type ContainerStatus struct {
@@ -477,6 +480,7 @@ type ReaperEngine struct {
 	procRoot          string
 	cgroupRoot        string
 	meminfoPath       string
+	vmstatPath        string
 	dropCachesPath    string
 	compactMemoryPath string
 	idleSeconds       int
@@ -496,12 +500,14 @@ type ReaperEngine struct {
 	hostActiveProjects map[string]int
 	hostTouchedAt      map[string]time.Time
 
-	dfMu         sync.Mutex
-	dfCache      DockerDFSummary
-	dfCachedAt   time.Time
-	dfHasCache   bool
-	dfRefreshing bool
-	dfWaitCh     chan struct{}
+	dfMu          sync.Mutex
+	dfCache       DockerDFSummary
+	dfCachedAt    time.Time
+	dfHasCache    bool
+	dfRefreshing  bool
+	dfFailCount   int
+	dfNextRetryAt time.Time
+	dfWaitCh      chan struct{}
 
 	topoMu      sync.Mutex
 	topoCond    *sync.Cond
@@ -523,6 +529,7 @@ func NewReaperEngine(docker DockerAPI, idleSeconds int, domain string, exempt []
 		procRoot:           "/proc",
 		cgroupRoot:         "/sys/fs/cgroup",
 		meminfoPath:        "/proc/meminfo",
+		vmstatPath:         "/proc/vmstat",
 		dropCachesPath:     "/proc/sys/vm/drop_caches",
 		compactMemoryPath:  "/proc/sys/vm/compact_memory",
 		idleSeconds:        idleSeconds,
@@ -651,14 +658,49 @@ func ParseMeminfo(path string) VMMemoryInfo {
 		swapUsed = fields["SwapTotal"] - fields["SwapFree"]
 	}
 	return VMMemoryInfo{
-		TotalBytes:     fields["MemTotal"],
-		FreeBytes:      fields["MemFree"],
-		AvailableBytes: fields["MemAvailable"],
-		CachedBytes:    fields["Cached"],
-		SwapTotalBytes: fields["SwapTotal"],
-		SwapFreeBytes:  fields["SwapFree"],
-		SwapUsedBytes:  swapUsed,
+		TotalBytes:           fields["MemTotal"],
+		FreeBytes:            fields["MemFree"],
+		AvailableBytes:       fields["MemAvailable"],
+		CachedBytes:          fields["Cached"],
+		SwapTotalBytes:       fields["SwapTotal"],
+		SwapFreeBytes:        fields["SwapFree"],
+		SwapUsedBytes:        swapUsed,
+		AnonBytes:            fields["AnonPages"],
+		SlabReclaimableBytes: fields["SReclaimable"],
 	}
+}
+
+// ParseVMStatBalloonBytes computes bytes currently held by virtio_balloon from /proc/vmstat counters.
+func ParseVMStatBalloonBytes(path string) uint64 {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	var inflate, deflate uint64
+	for _, line := range strings.Split(string(raw), "\n") {
+		parts := strings.Fields(line)
+		if len(parts) != 2 {
+			continue
+		}
+		switch parts[0] {
+		case "balloon_inflate":
+			inflate, _ = strconv.ParseUint(parts[1], 10, 64)
+		case "balloon_deflate":
+			deflate, _ = strconv.ParseUint(parts[1], 10, 64)
+		}
+	}
+	if inflate <= deflate {
+		return 0
+	}
+	return (inflate - deflate) * 4096
+}
+
+func (e *ReaperEngine) vmMemoryInfo() VMMemoryInfo {
+	info := ParseMeminfo(e.meminfoPath)
+	if e.vmstatPath != "" {
+		info.BalloonInflatedBytes = ParseVMStatBalloonBytes(e.vmstatPath)
+	}
+	return info
 }
 
 func parseCPUStat(path string) uint64 {
@@ -911,7 +953,7 @@ func (e *ReaperEngine) collectLocked(now time.Time) (map[string]*ProjectStatus, 
 			cached.info != nil &&
 			cached.state == item.State &&
 			cached.info.State.Pid > 0 &&
-			now.Sub(cached.fetchedAt) < 60*time.Second {
+			now.Sub(cached.fetchedAt) < 5*time.Minute {
 			inspectedByID[item.ID] = cached.info
 		} else {
 			needInspect = append(needInspect, item)
@@ -1185,7 +1227,7 @@ func (e *ReaperEngine) Status(now time.Time) (StatusResponse, error) {
 	return StatusResponse{
 		IdleSeconds:  idleSec,
 		Domain:       domain,
-		VMMemory:     ParseMeminfo(e.meminfoPath),
+		VMMemory:     e.vmMemoryInfo(),
 		Projects:     list,
 		Capabilities: caps,
 	}, nil
@@ -1503,6 +1545,11 @@ func (e *ReaperEngine) RemoveProject(project string, removeVolumes bool) (Remove
 	delete(e.hostTouchedAt, project)
 	e.actMu.Unlock()
 
+	e.dfMu.Lock()
+	e.dfCachedAt = time.Time{}
+	e.dfNextRetryAt = time.Time{}
+	e.dfMu.Unlock()
+
 	_, _ = e.RefreshTopology(time.Now())
 	return res, nil
 }
@@ -1514,11 +1561,19 @@ func (e *ReaperEngine) triggerDFRefreshLocked() chan struct{} {
 		e.dfWaitCh = ch
 		go func() {
 			df, err := e.docker.SystemDF()
+			now := time.Now()
 			e.dfMu.Lock()
 			if err == nil {
 				e.dfCache = df
-				e.dfCachedAt = time.Now()
+				e.dfCachedAt = now
 				e.dfHasCache = true
+				e.dfFailCount = 0
+				e.dfNextRetryAt = time.Time{}
+			} else {
+				e.dfFailCount++
+				shift := min(e.dfFailCount-1, 3)
+				backoff := min(15*time.Minute, (2*time.Minute)<<shift)
+				e.dfNextRetryAt = now.Add(backoff)
 			}
 			e.dfRefreshing = false
 			waitCh := e.dfWaitCh
@@ -1568,11 +1623,15 @@ func (e *ReaperEngine) DiskUsageWithRefresh(forceRefresh bool) DiskUsageInfo {
 		out.RegistryCacheBytes, out.SnapshotsBytes = e.extraDiskUsageFn()
 	}
 	if e.docker != nil {
+		now := time.Now()
 		e.dfMu.Lock()
 		wasUncached := !e.dfHasCache
-		stale := !e.dfHasCache || time.Since(e.dfCachedAt) > 5*time.Minute
+		stale := !e.dfHasCache || now.Sub(e.dfCachedAt) > 10*time.Minute
 		var waitCh chan struct{}
-		if forceRefresh || stale {
+		if forceRefresh {
+			e.dfNextRetryAt = time.Time{}
+			waitCh = e.triggerDFRefreshLocked()
+		} else if stale && !now.Before(e.dfNextRetryAt) {
 			waitCh = e.triggerDFRefreshLocked()
 		}
 		e.dfMu.Unlock()
@@ -1581,7 +1640,7 @@ func (e *ReaperEngine) DiskUsageWithRefresh(forceRefresh bool) DiskUsageInfo {
 			if forceRefresh {
 				select {
 				case <-waitCh:
-				case <-time.After(45 * time.Second):
+				case <-time.After(60 * time.Second):
 				}
 			} else if wasUncached {
 				// Allow instant mock/small Docker engines to populate synchronously without blocking slow disks.
@@ -1599,7 +1658,7 @@ func (e *ReaperEngine) DiskUsageWithRefresh(forceRefresh bool) DiskUsageInfo {
 			out.DockerVolumesBytes = e.dfCache.VolumesBytes
 			out.DockerBuildCacheBytes = e.dfCache.BuildCacheBytes
 			out.DockerReclaimableBytes = e.dfCache.ReclaimableBytes
-			out.DockerDFStale = time.Since(e.dfCachedAt) > 5*time.Minute
+			out.DockerDFStale = time.Since(e.dfCachedAt) > 10*time.Minute
 		}
 		out.DockerDFPending = e.dfRefreshing
 		e.dfMu.Unlock()
@@ -1642,6 +1701,7 @@ func (e *ReaperEngine) PruneDisk(all bool) (map[string]any, error) {
 	}
 	e.dfMu.Lock()
 	e.dfCachedAt = time.Time{}
+	e.dfNextRetryAt = time.Time{}
 	_ = e.triggerDFRefreshLocked()
 	e.dfMu.Unlock()
 	_, _ = e.RefreshTopology(time.Now())

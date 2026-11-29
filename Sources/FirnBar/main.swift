@@ -513,6 +513,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     private var latestVolumesPayload: [String: Any]?
     private var latestCachePayload: [String: Any]?
     private var currentDockerContext: String?
+    private var refreshTick = 0
     private var stopping = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -538,7 +539,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.checkForUpdates(userInitiated: false)
         }
         fallbackTimer = Timer.scheduledTimer(withTimeInterval: 10.0, repeats: true) { [weak self] _ in
-            self?.refreshStatus()
+            guard let self else { return }
+            self.refreshTick += 1
+            self.refreshStatus(includeSecondary: self.refreshTick % 6 == 0)
         }
     }
 
@@ -587,33 +590,42 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func refreshStatus() {
+    private func refreshStatus(includeSecondary: Bool = true) {
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let status = try? FirnHostClient.requestJSON(method: "GET", path: "/status", timeoutSeconds: 4)
             let hibernated = (status?["hibernated"] as? Bool) ?? false
             let dns = (status != nil && !hibernated) ? (try? FirnHostClient.requestJSON(method: "GET", path: "/dns", timeoutSeconds: 3)) : nil
-            let k8s = (status != nil && !hibernated) ? (try? FirnHostClient.requestJSON(method: "GET", path: "/k8s/status", timeoutSeconds: 3)) : nil
-            let k8sServices = (status != nil && !hibernated) ? (try? FirnHostClient.requestJSON(method: "GET", path: "/k8s/services", timeoutSeconds: 3)) : nil
-            let machines = (status != nil && !hibernated) ? (try? FirnHostClient.requestJSON(method: "GET", path: "/machines", timeoutSeconds: 3)) : nil
-            let diskUsage = (status != nil) ? (try? FirnHostClient.requestJSON(method: "GET", path: "/disk/usage", timeoutSeconds: 3)) : nil
-            let volSnaps = (status != nil && !hibernated) ? (try? FirnHostClient.requestJSON(method: "GET", path: "/volumes/snapshots", timeoutSeconds: 3)) : nil
-            let regCache = (status != nil && !hibernated) ? (try? FirnHostClient.requestJSON(method: "GET", path: "/cache/status", timeoutSeconds: 3)) : nil
-            let dockerCtx = Self.readCurrentDockerContext()
+            let k8s = (includeSecondary && status != nil && !hibernated) ? (try? FirnHostClient.requestJSON(method: "GET", path: "/k8s/status", timeoutSeconds: 3)) : nil
+            let k8sServices = (includeSecondary && status != nil && !hibernated) ? (try? FirnHostClient.requestJSON(method: "GET", path: "/k8s/services", timeoutSeconds: 3)) : nil
+            let machines = (includeSecondary && status != nil && !hibernated) ? (try? FirnHostClient.requestJSON(method: "GET", path: "/machines", timeoutSeconds: 3)) : nil
+            let diskUsage = (includeSecondary && status != nil) ? (try? FirnHostClient.requestJSON(method: "GET", path: "/disk/usage", timeoutSeconds: 3)) : nil
+            let volSnaps = (includeSecondary && status != nil && !hibernated) ? (try? FirnHostClient.requestJSON(method: "GET", path: "/volumes/snapshots", timeoutSeconds: 3)) : nil
+            let regCache = (includeSecondary && status != nil && !hibernated) ? (try? FirnHostClient.requestJSON(method: "GET", path: "/cache/status", timeoutSeconds: 3)) : nil
+            let dockerCtx = includeSecondary ? Self.readCurrentDockerContext() : nil
 
             if let tv = (status?["topologyVersion"] as? NSNumber)?.uint64Value {
                 self?.lastEventVersion = tv
             }
             DispatchQueue.main.async {
                 guard let self else { return }
+                let clearGuestPayloads = (status == nil || hibernated)
+                let resolvedK8s = clearGuestPayloads ? nil : (includeSecondary ? k8s : self.latestK8sPayload)
+                let resolvedK8sServices = clearGuestPayloads ? nil : (includeSecondary ? k8sServices : self.latestK8sServicesPayload)
+                let resolvedMachines = clearGuestPayloads ? nil : (includeSecondary ? machines : self.latestMachinesPayload)
+                let resolvedDiskUsage = (status == nil) ? nil : (includeSecondary ? diskUsage : self.latestDiskPayload)
+                let resolvedVolSnaps = clearGuestPayloads ? nil : (includeSecondary ? volSnaps : self.latestVolumesPayload)
+                let resolvedRegCache = clearGuestPayloads ? nil : (includeSecondary ? regCache : self.latestCachePayload)
+                let resolvedDockerCtx = includeSecondary ? dockerCtx : (self.currentDockerContext ?? Self.readCurrentDockerContext())
+
                 self.latestStatusPayload = status
                 self.latestDNSPayload = dns
-                self.latestK8sPayload = k8s
-                self.latestK8sServicesPayload = k8sServices
-                self.latestMachinesPayload = machines
-                self.latestDiskPayload = diskUsage
-                self.latestVolumesPayload = volSnaps
-                self.latestCachePayload = regCache
-                self.currentDockerContext = dockerCtx
+                self.latestK8sPayload = resolvedK8s
+                self.latestK8sServicesPayload = resolvedK8sServices
+                self.latestMachinesPayload = resolvedMachines
+                self.latestDiskPayload = resolvedDiskUsage
+                self.latestVolumesPayload = resolvedVolSnaps
+                self.latestCachePayload = resolvedRegCache
+                self.currentDockerContext = resolvedDockerCtx
                 if let hostMem = status?["hostMemory"] as? [String: Any] {
                     let fpBytes = (hostMem["footprintBytes"] as? NSNumber)?.doubleValue ?? 0
                     let cpu = (hostMem["cpuPercent"] as? NSNumber)?.doubleValue ?? 0
@@ -625,24 +637,24 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.rebuildMenu(
                     statusPayload: status,
                     dnsPayload: dns,
-                    k8sPayload: k8s,
-                    machinesPayload: machines,
-                    diskPayload: diskUsage,
-                    k8sServicesPayload: k8sServices,
-                    volumesPayload: volSnaps,
-                    cachePayload: regCache
+                    k8sPayload: resolvedK8s,
+                    machinesPayload: resolvedMachines,
+                    diskPayload: resolvedDiskUsage,
+                    k8sServicesPayload: resolvedK8sServices,
+                    volumesPayload: resolvedVolSnaps,
+                    cachePayload: resolvedRegCache
                 )
                 Task { @MainActor in
                     self.store?.applyPayloads(
                         statusPayload: status,
                         dnsPayload: dns,
-                        k8sPayload: k8s,
-                        machinesPayload: machines,
-                        diskPayload: diskUsage,
-                        k8sServicesPayload: k8sServices,
-                        volumesPayload: volSnaps,
-                        cachePayload: regCache,
-                        currentDockerContext: dockerCtx,
+                        k8sPayload: resolvedK8s,
+                        machinesPayload: resolvedMachines,
+                        diskPayload: resolvedDiskUsage,
+                        k8sServicesPayload: resolvedK8sServices,
+                        volumesPayload: resolvedVolSnaps,
+                        cachePayload: resolvedRegCache,
+                        currentDockerContext: resolvedDockerCtx,
                         availableUpdateTag: self.availableUpdateTag
                     )
                 }
@@ -660,6 +672,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         proc.standardError = FileHandle.nullDevice
         do {
             try proc.run()
+            try? pipe.fileHandleForWriting.close()
+            defer { try? pipe.fileHandleForReading.close() }
             proc.waitUntilExit()
             guard proc.terminationStatus == 0 else { return nil }
             let data = pipe.fileHandleForReading.readDataToEndOfFile()

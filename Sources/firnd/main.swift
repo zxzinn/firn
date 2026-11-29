@@ -383,11 +383,9 @@ func runDaemon() throws {
                 if let (status, data) = try? bridge.guestHTTP(method: "GET", path: "/status", timeoutSeconds: 2.0),
                    status == 200,
                    let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                    if runner.getBalloonTargetBytes() < cfg.maxMemoryBytes,
-                       let vmMem = obj["vmMemory"] as? [String: Any],
-                       let available = (vmMem["availableBytes"] as? NSNumber)?.uint64Value,
-                       available < cfg.minBalloonBytes {
-                        runner.setBalloonTargetBytes(cfg.maxMemoryBytes)
+                    if let vmMem = obj["vmMemory"] as? [String: Any],
+                       balloon.evaluateSafetyAdjustment(from: vmMem) != nil {
+                        // Safety expansion or Out-of-puff back-off applied incrementally.
                     } else if tick % 4 == 0 {
                         balloon.periodicIdleTrimIfHelpful()
                     }

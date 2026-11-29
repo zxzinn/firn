@@ -8,8 +8,8 @@ private final class IOThreadPool {
     private let cond = NSCondition()
     private var queue: [() -> Void] = []
     private var idleWorkers = 0
-    private let maxIdleWorkers = 32
-    private let idleTimeout: TimeInterval = 30.0
+    private let maxIdleWorkers = 8
+    private let idleTimeout: TimeInterval = 10.0
 
     func submit(_ work: @escaping () -> Void) {
         cond.lock()
@@ -30,6 +30,10 @@ private final class IOThreadPool {
             var task: (() -> Void)?
             cond.lock()
             if queue.isEmpty {
+                if idleWorkers >= maxIdleWorkers {
+                    cond.unlock()
+                    return
+                }
                 idleWorkers += 1
                 let deadline = Date().addingTimeInterval(idleTimeout)
                 while queue.isEmpty {
@@ -38,10 +42,6 @@ private final class IOThreadPool {
                     }
                 }
                 idleWorkers = max(0, idleWorkers - 1)
-                if queue.isEmpty && idleWorkers >= maxIdleWorkers {
-                    cond.unlock()
-                    return
-                }
                 if queue.isEmpty {
                     // Timed out idle.
                     cond.unlock()
@@ -61,14 +61,14 @@ public func spawnIOThread(_ body: @escaping () -> Void) {
     IOThreadPool.shared.submit(body)
 }
 
-private func setNonBlocking(_ fd: Int32) {
+func setNonBlocking(_ fd: Int32) {
     let flags = fcntl(fd, F_GETFL, 0)
     if flags >= 0 {
         _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
     }
 }
 
-private func setBlocking(_ fd: Int32) {
+func setBlocking(_ fd: Int32) {
     let flags = fcntl(fd, F_GETFL, 0)
     if flags >= 0 {
         _ = fcntl(fd, F_SETFL, flags & ~O_NONBLOCK)
@@ -111,10 +111,10 @@ private func writeRawExact(fd: Int32, base: UnsafeRawPointer, count: Int) -> Boo
 
 private final class StreamBufferPool {
     static let shared = StreamBufferPool()
-    let bufferSize = 2 << 20
+    let bufferSize = 1 << 20
     private let lock = NSLock()
     private var free: [UnsafeMutableRawPointer] = []
-    private let maxCached = 24
+    private let maxCached = 8
 
     func borrow() -> UnsafeMutableRawPointer {
         lock.lock()

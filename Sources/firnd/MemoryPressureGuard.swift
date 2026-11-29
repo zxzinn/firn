@@ -176,7 +176,7 @@ public final class MemoryPressureGuard {
             }
         }
 
-        let balloonInfo = balloon.shrinkToGuestDemand(dropCaches: true, converge: true)
+        let balloonInfo = balloon.shrinkToGuestDemand(dropCaches: !frozenProjects.isEmpty, converge: true)
         if !frozenProjects.isEmpty {
             autoThaw.syncTopologyNow()
             fputs("[firnd] memory pressure (\(normalized)): frozen+reclaimed \(frozenProjects.joined(separator: ", "))\n", stderr)

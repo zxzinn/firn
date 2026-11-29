@@ -284,6 +284,95 @@ public enum FirnLaunchAgent {
     }
 }
 
+public struct GuestMemorySnapshot: Sendable, Equatable {
+    public var totalBytes: UInt64
+    public var freeBytes: UInt64
+    public var availableBytes: UInt64
+    public var balloonInflatedBytes: UInt64
+
+    public init(
+        totalBytes: UInt64 = 0,
+        freeBytes: UInt64 = 0,
+        availableBytes: UInt64 = 0,
+        balloonInflatedBytes: UInt64 = 0
+    ) {
+        self.totalBytes = totalBytes
+        self.freeBytes = freeBytes
+        self.availableBytes = availableBytes
+        self.balloonInflatedBytes = balloonInflatedBytes
+    }
+}
+
+private func isBalloonStalled(snapshot: GuestMemorySnapshot, requestedInflatedBytes: UInt64) -> Bool {
+    guard requestedInflatedBytes > 0, snapshot.balloonInflatedBytes > 0 else { return false }
+    guard requestedInflatedBytes > snapshot.balloonInflatedBytes &+ (192 * 1024 * 1024) else { return false }
+    return (snapshot.freeBytes > 0 && snapshot.freeBytes < 160 * 1024 * 1024)
+        || snapshot.availableBytes < 512 * 1024 * 1024
+}
+
+public func computeSafeBalloonTarget(
+    snapshot: GuestMemorySnapshot,
+    currentTargetBytes: UInt64,
+    minBalloonBytes: UInt64,
+    maxMemoryBytes: UInt64,
+    headroomBytes: UInt64 = 1024 * 1024 * 1024
+) -> UInt64 {
+    let mibAlignMask = ~UInt64((1 << 20) - 1)
+    let requestedInflated = maxMemoryBytes > currentTargetBytes ? (maxMemoryBytes - currentTargetBytes) : 0
+    if currentTargetBytes < maxMemoryBytes && isBalloonStalled(snapshot: snapshot, requestedInflatedBytes: requestedInflated) {
+        let actualGuestBudget = maxMemoryBytes > snapshot.balloonInflatedBytes
+            ? (maxMemoryBytes - snapshot.balloonInflatedBytes)
+            : minBalloonBytes
+        let backedOff = (actualGuestBudget &+ 256 * 1024 * 1024) & mibAlignMask
+        return min(maxMemoryBytes, max(minBalloonBytes, backedOff))
+    }
+
+    let effectiveBalloon: UInt64
+    if snapshot.balloonInflatedBytes > 0 {
+        effectiveBalloon = snapshot.balloonInflatedBytes
+    } else if snapshot.totalBytes > snapshot.availableBytes &+ requestedInflated {
+        effectiveBalloon = requestedInflated
+    } else {
+        effectiveBalloon = 0
+    }
+
+    let guestActivePlusAvail = maxMemoryBytes > effectiveBalloon
+        ? (maxMemoryBytes - effectiveBalloon)
+        : minBalloonBytes
+    let nonAvailable = guestActivePlusAvail > snapshot.availableBytes
+        ? (guestActivePlusAvail - snapshot.availableBytes)
+        : 0
+    let raw = min(maxMemoryBytes, max(minBalloonBytes, nonAvailable &+ headroomBytes))
+    let aligned = raw & mibAlignMask
+    return min(maxMemoryBytes, max(minBalloonBytes, aligned))
+}
+
+public func computeSafetyExpansionTarget(
+    snapshot: GuestMemorySnapshot,
+    currentTargetBytes: UInt64,
+    minBalloonBytes: UInt64,
+    maxMemoryBytes: UInt64,
+    lowAvailableThresholdBytes: UInt64 = 384 * 1024 * 1024,
+    stepBytes: UInt64 = 1024 * 1024 * 1024
+) -> UInt64? {
+    guard currentTargetBytes < maxMemoryBytes else { return nil }
+    let requestedInflated = maxMemoryBytes - currentTargetBytes
+    let safeTarget = computeSafeBalloonTarget(
+        snapshot: snapshot,
+        currentTargetBytes: currentTargetBytes,
+        minBalloonBytes: minBalloonBytes,
+        maxMemoryBytes: maxMemoryBytes
+    )
+    if isBalloonStalled(snapshot: snapshot, requestedInflatedBytes: requestedInflated) {
+        return safeTarget > currentTargetBytes ? safeTarget : nil
+    }
+    if snapshot.availableBytes < lowAvailableThresholdBytes {
+        let stepped = min(maxMemoryBytes, max(currentTargetBytes &+ stepBytes, safeTarget))
+        return stepped > currentTargetBytes ? stepped : nil
+    }
+    return nil
+}
+
 public func computeBalloonTargetBytes(
     usedGuestBytes: UInt64,
     minBalloonBytes: UInt64,
