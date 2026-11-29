@@ -31,7 +31,8 @@ public final class AutoThawProxy {
     private let isHibernatedCheck: () -> Bool
 
     private let lock = NSLock()
-    private var listeners: [Int: [Int32]] = [:]
+    private let acceptQueue = DispatchQueue(label: "dev.firn.autothaw.accept", qos: .userInitiated)
+    private var listeners: [Int: [DispatchSourceRead]] = [:]
     private var mappingsByPort: [Int: PortMappingEntry] = [:]
     private var lastPorts: [PortMappingEntry] = []
     private var lastRecords: [DNSRecordEntry] = []
@@ -41,7 +42,7 @@ public final class AutoThawProxy {
     private let topoCond = NSCondition()
     private let thawCond = NSCondition()
     private var thawingProjects: Set<String> = []
-    private var httpListenFDs: [Int32] = []
+    private var httpListenSources: [DispatchSourceRead] = []
     private var lastKnownProjects: Set<String> = []
     private var running = false
     private let sessionLock = NSLock()
@@ -241,6 +242,34 @@ public final class AutoThawProxy {
         return copy
     }
 
+    private func makeAcceptSource(listenFD: Int32, onAccept: @escaping (Int32) -> Void) -> DispatchSourceRead {
+        setNonBlocking(listenFD)
+        let source = DispatchSource.makeReadSource(fileDescriptor: listenFD, queue: acceptQueue)
+        source.setEventHandler { [weak self] in
+            guard let self, self.running else { return }
+            while self.running {
+                let clientFD = accept(listenFD, nil, nil)
+                if clientFD < 0 {
+                    if errno == EAGAIN || errno == EWOULDBLOCK {
+                        break
+                    }
+                    if errno == EINTR {
+                        continue
+                    }
+                    break
+                }
+                setBlocking(clientFD)
+                configureClientSocket(clientFD)
+                onAccept(clientFD)
+            }
+        }
+        source.setCancelHandler {
+            Darwin.close(listenFD)
+        }
+        source.resume()
+        return source
+    }
+
     private func reconcilePortListeners(_ entries: [PortMappingEntry]) {
         var desired: [Int: PortMappingEntry] = [:]
         for entry in entries {
@@ -248,26 +277,33 @@ public final class AutoThawProxy {
         }
 
         lock.lock()
-        for (port, fds) in listeners where desired[port] == nil {
-            for fd in fds { close(fd) }
+        var removedSources: [DispatchSourceRead] = []
+        for (port, sources) in listeners where desired[port] == nil {
+            removedSources.append(contentsOf: sources)
             listeners.removeValue(forKey: port)
         }
         mappingsByPort = desired
         let toOpen = desired.keys.filter { listeners[$0] == nil }
         lock.unlock()
 
+        for src in removedSources {
+            src.cancel()
+        }
+
         for port in toOpen {
             guard port > 0 && port <= 65535 else { continue }
             let fds = Self.bindLoopbackDualStack(port: UInt16(port))
             if !fds.isEmpty {
-                lock.lock()
-                listeners[port] = fds
-                lock.unlock()
-                for fd in fds {
-                    spawnIOThread { [weak self] in
-                        self?.acceptPortLoop(hostPort: port, listenFD: fd)
+                let sources = fds.map { fd in
+                    makeAcceptSource(listenFD: fd) { [weak self] clientFD in
+                        spawnIOThread { [weak self] in
+                            self?.forwardAcceptedClient(clientFD: clientFD, hostPort: port)
+                        }
                     }
                 }
+                lock.lock()
+                listeners[port] = sources
+                lock.unlock()
             }
         }
     }
@@ -321,20 +357,6 @@ public final class AutoThawProxy {
         }
 
         return bound
-    }
-
-    private func acceptPortLoop(hostPort: Int, listenFD: Int32) {
-        while running {
-            let clientFD = accept(listenFD, nil, nil)
-            if clientFD < 0 {
-                if errno == EINTR { continue }
-                break
-            }
-            configureClientSocket(clientFD)
-            spawnIOThread { [weak self] in
-                self?.forwardAcceptedClient(clientFD: clientFD, hostPort: hostPort)
-            }
-        }
     }
 
     public func openTunnelWithRetry(host: String, port: UInt16, attempts: Int = 5) throws -> any StreamChannel {
@@ -437,19 +459,10 @@ public final class AutoThawProxy {
         guard !fds.isEmpty else {
             throw NSError(domain: "Firn", code: 40, userInfo: [NSLocalizedDescriptionKey: "Cannot bind HTTP domain proxy port \(httpProxyPort)"])
         }
-        httpListenFDs = fds
-        for fd in fds {
-            spawnIOThread { [weak self] in
-                while self?.running == true {
-                    let clientFD = accept(fd, nil, nil)
-                    if clientFD < 0 {
-                        if errno == EINTR { continue }
-                        break
-                    }
-                    configureClientSocket(clientFD)
-                    spawnIOThread {
-                        self?.handleHTTPDomainClient(clientFD)
-                    }
+        httpListenSources = fds.map { fd in
+            makeAcceptSource(listenFD: fd) { [weak self] clientFD in
+                spawnIOThread { [weak self] in
+                    self?.handleHTTPDomainClient(clientFD)
                 }
             }
         }
@@ -521,16 +534,17 @@ public final class AutoThawProxy {
 
     public func stop() {
         running = false
-        for fd in httpListenFDs {
-            close(fd)
+        for src in httpListenSources {
+            src.cancel()
         }
-        httpListenFDs.removeAll()
+        httpListenSources.removeAll()
         lock.lock()
-        for fds in listeners.values {
-            for fd in fds { close(fd) }
-        }
+        let activeSources = listeners.values.flatMap { $0 }
         listeners.removeAll()
         lock.unlock()
+        for src in activeSources {
+            src.cancel()
+        }
         topoCond.lock()
         topoCond.broadcast()
         topoCond.unlock()

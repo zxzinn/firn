@@ -16,6 +16,8 @@ public enum CertAuthority {
     private static let keychainLock = NSLock()
     private static var ephemeralKeychain: SecKeychain?
     private static var identityCache: [String: SecIdentity] = [:]
+    private static let trustCacheLock = NSLock()
+    private static var trustStatusCache: [String: (status: CATrustStatus, modTime: Date?, checkedAt: Date)] = [:]
 
     private static func getOrCreateEphemeralKeychain() throws -> (keychain: SecKeychain, access: SecAccess?) {
         keychainLock.lock()
@@ -69,6 +71,12 @@ public enum CertAuthority {
         proc.standardOutput = outPipe
         proc.standardError = errPipe
         try proc.run()
+        try? outPipe.fileHandleForWriting.close()
+        try? errPipe.fileHandleForWriting.close()
+        defer {
+            try? outPipe.fileHandleForReading.close()
+            try? errPipe.fileHandleForReading.close()
+        }
         var outData = Data()
         var errData = Data()
         let group = DispatchGroup()
@@ -310,10 +318,25 @@ public enum CertAuthority {
 
     public static func caTrustStatus(in certsDir: URL = FirnPaths.certsDir) -> CATrustStatus {
         let certURL = certsDir.appendingPathComponent("ca.crt")
-        let exists = FileManager.default.fileExists(atPath: certURL.path)
+        let fm = FileManager.default
+        let exists = fm.fileExists(atPath: certURL.path)
         guard exists else {
+            trustCacheLock.lock()
+            trustStatusCache.removeValue(forKey: certURL.path)
+            trustCacheLock.unlock()
             return CATrustStatus(exists: false, trusted: false, certPath: certURL.path, fingerprint: "")
         }
+        let modTime = (try? fm.attributesOfItem(atPath: certURL.path)[.modificationDate] as? Date)
+        let now = Date()
+        trustCacheLock.lock()
+        if let cached = trustStatusCache[certURL.path],
+           cached.modTime == modTime,
+           now.timeIntervalSince(cached.checkedAt) < 60.0 {
+            trustCacheLock.unlock()
+            return cached.status
+        }
+        trustCacheLock.unlock()
+
         var fp = ""
         if let fpRes = try? runTool(openSSLPath, ["x509", "-in", certURL.path, "-noout", "-fingerprint", "-sha256"]),
            fpRes.code == 0 {
@@ -321,7 +344,11 @@ public enum CertAuthority {
         }
         let verify = try? runTool(securityPath, ["verify-cert", "-c", certURL.path, "-L"])
         let trusted = (verify?.code == 0)
-        return CATrustStatus(exists: true, trusted: trusted, certPath: certURL.path, fingerprint: fp)
+        let status = CATrustStatus(exists: true, trusted: trusted, certPath: certURL.path, fingerprint: fp)
+        trustCacheLock.lock()
+        trustStatusCache[certURL.path] = (status: status, modTime: modTime, checkedAt: now)
+        trustCacheLock.unlock()
+        return status
     }
 
     public static func pfAnchorContents(httpPort: UInt16, httpsPort: UInt16) -> String {

@@ -225,6 +225,17 @@ func (s *FirnFSServer) BroadcastInvalidations(relPaths []string) {
 	if len(relPaths) == 0 {
 		return
 	}
+	s.mu.Lock()
+	if len(s.clients) == 0 {
+		s.mu.Unlock()
+		return
+	}
+	conns := make([]*fsClientConn, 0, len(s.clients))
+	for c := range s.clients {
+		conns = append(conns, c)
+	}
+	s.mu.Unlock()
+
 	var buf bytes.Buffer
 	var tmp2 [2]byte
 	cleaned := make([]string, 0, len(relPaths))
@@ -241,13 +252,6 @@ func (s *FirnFSServer) BroadcastInvalidations(relPaths []string) {
 		writeShortStr(&buf, p)
 	}
 	payload := buf.Bytes()
-
-	s.mu.Lock()
-	conns := make([]*fsClientConn, 0, len(s.clients))
-	for c := range s.clients {
-		conns = append(conns, c)
-	}
-	s.mu.Unlock()
 
 	for _, cc := range conns {
 		_ = cc.writeFrame(0, fsOpPushInvalidate, payload)

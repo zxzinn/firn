@@ -25,6 +25,8 @@ type fakeDocker struct {
 	containers map[string]dockerContainerSummary
 	inspects   map[string]*dockerContainerInspect
 	df         DockerDFSummary
+	dfErr      error
+	dfCalls    int
 	paused     []string
 	unpaused   []string
 }
@@ -32,6 +34,10 @@ type fakeDocker struct {
 func (f *fakeDocker) SystemDF() (DockerDFSummary, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.dfCalls++
+	if f.dfErr != nil {
+		return DockerDFSummary{}, f.dfErr
+	}
 	return f.df, nil
 }
 
@@ -508,6 +514,72 @@ func TestDiskUsageNonBlockingSingleflight(t *testing.T) {
 	du2 := eng.DiskUsageWithRefresh(true)
 	if du2.DockerImagesBytes != 123<<20 || du2.DockerDFPending {
 		t.Fatalf("expected force refresh to return completed 123 MiB DF, got %+v", du2)
+	}
+}
+
+func TestParseVMStatBalloonBytes(t *testing.T) {
+	dir := t.TempDir()
+	vmstat := filepath.Join(dir, "vmstat")
+
+	if err := os.WriteFile(vmstat, []byte("pgpgin 10\nballoon_inflate 1000\nballoon_deflate 250\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := ParseVMStatBalloonBytes(vmstat); got != 750*4096 {
+		t.Fatalf("expected %d inflated bytes, got %d", 750*4096, got)
+	}
+
+	if err := os.WriteFile(vmstat, []byte("balloon_inflate 500\nballoon_deflate 500\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := ParseVMStatBalloonBytes(vmstat); got != 0 {
+		t.Fatalf("expected 0 when inflate == deflate, got %d", got)
+	}
+
+	if err := os.WriteFile(vmstat, []byte("balloon_inflate 200\nballoon_deflate 500\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := ParseVMStatBalloonBytes(vmstat); got != 0 {
+		t.Fatalf("expected 0 when deflate > inflate, got %d", got)
+	}
+}
+
+func TestDiskUsageFailureBackoffAndForceReset(t *testing.T) {
+	fd := &fakeDocker{
+		containers: map[string]dockerContainerSummary{},
+		inspects:   map[string]*dockerContainerInspect{},
+		df:         DockerDFSummary{ImagesBytes: 77 << 20},
+		dfErr:      errors.New("context canceled"),
+	}
+	eng := NewReaperEngine(fd, 900, "firn.local", nil)
+
+	_ = eng.DiskUsageWithRefresh(false)
+	fd.mu.Lock()
+	callsAfterFirst := fd.dfCalls
+	fd.mu.Unlock()
+	if callsAfterFirst != 1 {
+		t.Fatalf("expected 1 SystemDF call on initial attempt, got %d", callsAfterFirst)
+	}
+
+	// Subsequent non-forced call must respect failure backoff and skip SystemDF.
+	_ = eng.DiskUsageWithRefresh(false)
+	fd.mu.Lock()
+	callsAfterSecond := fd.dfCalls
+	fd.dfErr = nil
+	fd.mu.Unlock()
+	if callsAfterSecond != 1 {
+		t.Fatalf("expected backoff to skip retry on immediate !forceRefresh, got %d calls", callsAfterSecond)
+	}
+
+	// Explicit forceRefresh clears backoff and picks up healthy data.
+	duForced := eng.DiskUsageWithRefresh(true)
+	fd.mu.Lock()
+	callsAfterForced := fd.dfCalls
+	fd.mu.Unlock()
+	if callsAfterForced != 2 {
+		t.Fatalf("expected forceRefresh to bypass backoff and call SystemDF, got %d calls", callsAfterForced)
+	}
+	if duForced.DockerImagesBytes != 77<<20 {
+		t.Fatalf("expected 77 MiB after forceRefresh recovery, got %+v", duForced)
 	}
 }
 

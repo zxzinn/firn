@@ -167,4 +167,43 @@ try v07Cfg.save(to: tmpV07Dir)
 let reloadedV07 = FirnConfig.load(from: tmpV07Dir)
 expect(reloadedV07 == v07Cfg && reloadedV07.autoTrimMinutes == 15 && !reloadedV07.memoryPressureReclaim && reloadedV07.extraMounts.count == 1 && reloadedV07.extraMounts[0].readOnly, "v0.7.0 FirnConfig extraMounts/autoTrimMinutes/memoryPressureReclaim roundtrip failed")
 
+// Safe balloon controller math (fixed-point, Out-of-puff back-off, hysteresis expansion)
+let giB: UInt64 = 1024 * 1024 * 1024
+let miB: UInt64 = 1024 * 1024
+let fixedPointSnap = GuestMemorySnapshot(
+    totalBytes: 7 * giB + 768 * miB,
+    freeBytes: 300 * miB,
+    availableBytes: 1 * giB,
+    balloonInflatedBytes: 3 * giB
+)
+let fixedTarget = computeSafeBalloonTarget(
+    snapshot: fixedPointSnap,
+    currentTargetBytes: 5 * giB,
+    minBalloonBytes: minB,
+    maxMemoryBytes: maxB
+)
+expect(fixedTarget == 5 * giB, "computeSafeBalloonTarget fixed-point mismatch: got \(fixedTarget) expected \(5 * giB)")
+
+let stallInflated = UInt64(2867) * miB // ~2.8 GiB actually inflated while target requests 4 GiB
+let stallSnap = GuestMemorySnapshot(
+    totalBytes: 7 * giB + 768 * miB,
+    freeBytes: 90 * miB,
+    availableBytes: 1800 * miB,
+    balloonInflatedBytes: stallInflated
+)
+let backedOffTarget = computeSafeBalloonTarget(
+    snapshot: stallSnap,
+    currentTargetBytes: 4 * giB,
+    minBalloonBytes: minB,
+    maxMemoryBytes: maxB
+)
+expect(backedOffTarget > maxB - stallInflated, "Out-of-puff stall must back target UP above actual guest budget (\(maxB - stallInflated)), got \(backedOffTarget)")
+
+let okSnap = GuestMemorySnapshot(totalBytes: 7 * giB + 768 * miB, freeBytes: 300 * miB, availableBytes: 500 * miB, balloonInflatedBytes: 4 * giB)
+expect(computeSafetyExpansionTarget(snapshot: okSnap, currentTargetBytes: 4 * giB, minBalloonBytes: minB, maxMemoryBytes: maxB) == nil, "Safety expansion must stay nil when available >= threshold")
+
+let lowAvailSnap = GuestMemorySnapshot(totalBytes: 7 * giB + 768 * miB, freeBytes: 200 * miB, availableBytes: 300 * miB, balloonInflatedBytes: 4 * giB)
+let steppedTarget = computeSafetyExpansionTarget(snapshot: lowAvailSnap, currentTargetBytes: 4 * giB, minBalloonBytes: minB, maxMemoryBytes: maxB)
+expect(steppedTarget == 5 * giB, "Safety expansion must step by +1 GiB instead of jumping to maxMemoryBytes, got \(String(describing: steppedTarget))")
+
 print("FirnCoreCheck: all checks passed")

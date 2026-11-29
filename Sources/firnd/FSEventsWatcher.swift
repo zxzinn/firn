@@ -3,6 +3,11 @@ import Foundation
 import FirnCore
 
 public final class FSEventsWatcher {
+    private static let ignoredHomeTopDirs: Set<String> = [
+        "Library", ".Trash", ".cache", ".npm", ".pnpm-store", ".yarn",
+        ".cargo", ".rustup", ".gradle", ".m2", ".claude", ".codex",
+        ".gemini", ".local", ".docker", ".OrbStack",
+    ]
     private let watchRoot: String
     private let ignorePrefix: String
     private let onBatch: ([String]) -> Void
@@ -45,7 +50,6 @@ public final class FSEventsWatcher {
         }
         let flags = FSEventStreamCreateFlags(
             kFSEventStreamCreateFlagFileEvents
-                | kFSEventStreamCreateFlagNoDefer
                 | kFSEventStreamCreateFlagUseCFTypes
         )
         guard let stream = FSEventStreamCreate(
@@ -54,11 +58,14 @@ public final class FSEventsWatcher {
             &ctx,
             [watchRoot] as CFArray,
             FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
-            0.005,
+            0.05,
             flags
         ) else {
             return
         }
+        let exclusionSubdirs = ["Library", ".Trash", ".firn", ".cache", ".npm", ".local", ".gemini", ".codex"]
+        let exclusionPaths = exclusionSubdirs.map { (watchRoot as NSString).appendingPathComponent($0) }
+        _ = FSEventStreamSetExclusionPaths(stream, exclusionPaths as CFArray)
         streamRef = stream
         FSEventStreamSetDispatchQueue(stream, queue)
         FSEventStreamStart(stream)
@@ -75,6 +82,17 @@ public final class FSEventsWatcher {
 
     private func isIgnoredRuntimePath(_ p: String) -> Bool {
         if p == ignorePrefix {
+            return true
+        }
+        let rootSlash = watchRoot.hasSuffix("/") ? watchRoot : watchRoot + "/"
+        if p.hasPrefix(rootSlash) {
+            let relRoot = String(p.dropFirst(rootSlash.count))
+            let topDir = relRoot.split(separator: "/", maxSplits: 1).first.map(String.init) ?? ""
+            if Self.ignoredHomeTopDirs.contains(topDir) {
+                return true
+            }
+        }
+        if p.contains("/.git/objects/") || p.contains("/.git/logs/") || p.hasSuffix("/.DS_Store") {
             return true
         }
         let stateSlash = ignorePrefix + "/"
@@ -123,7 +141,7 @@ public final class FSEventsWatcher {
         lock.unlock()
 
         if shouldSchedule {
-            queue.asyncAfter(deadline: .now() + 0.008) { [weak self] in
+            queue.asyncAfter(deadline: .now() + 0.05) { [weak self] in
                 self?.flush()
             }
         }
