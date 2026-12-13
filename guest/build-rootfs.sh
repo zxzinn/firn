@@ -33,11 +33,15 @@ else
 fi
 
 echo "[firn-rootfs] building Alpine 3.21 rootfs, kernel Image, and initramfs via Docker (${DOCKER_ARGS[*]:-default})..."
+# Large random writes through a shared host mount can leave truncated VM images.
+# Build on Linux storage and publish only after the archive reaches the host.
+stage="$(mktemp -d "$OUT_DIR/.build.XXXXXXXX")"
+trap 'rm -rf "$stage"' EXIT
 docker ${DOCKER_ARGS[@]+"${DOCKER_ARGS[@]}"} run --rm --platform linux/arm64 -i \
   -v "$SCRIPT_DIR:/work:ro" \
-  -v "$OUT_DIR:/out" \
   alpine:3.21 sh -euxo pipefail -c '
-    mkdir -p /rootfs /tmp/work
+    exec 3>&1 1>&2
+    mkdir -p /rootfs /tmp/work /out
     apk add --no-cache -q e2fsprogs python3 >/dev/null
 
     mkdir -p /rootfs/etc/apk
@@ -106,7 +110,9 @@ EOF
     mke2fs -t ext4 -d /rootfs -L firn-root /out/rootfs.ext4.tmp >/dev/null
     mv /out/rootfs.ext4.tmp /out/rootfs.ext4
     chmod 0644 /out/vmlinux.Image /out/initramfs.img /out/rootfs.ext4
-  '
+    tar -C /out -czf - vmlinux.Image initramfs.img rootfs.ext4 >&3
+  ' | tar -xzf - -C "$stage"
+mv "$stage"/{vmlinux.Image,initramfs.img,rootfs.ext4} "$OUT_DIR/"
 
 printf '%s\n' "${FIRN_IMAGE_VERSION:-local-build}" >"$OUT_DIR/version.txt"
 

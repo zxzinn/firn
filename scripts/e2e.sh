@@ -54,6 +54,7 @@ step() {
 step "1. Boot Firn VM & verify capabilities"
 "$FIRN_BIN" down >/dev/null 2>&1 || true
 "$FIRN_BIN" up
+"$FIRN_BIN" shell -- sh -ec 'if [ -c /dev/kvm ]; then test -c /dev/vhost-vsock && test -c /dev/vhost-net && test -S /dev/log; fi'
 STATUS_JSON="$("$FIRN_BIN" status --json)"
 python3 - "$STATUS_JSON" <<'PYEOF'
 import json, sys
