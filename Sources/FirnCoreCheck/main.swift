@@ -155,7 +155,7 @@ expect(HostProcessMetrics.samplePID(getpid())?.footprint ?? 0 > 0, "Expected non
 _ = FirnHostClient.metalGPUDeviceName()
 
 // v0.6.x & v0.7.0 assertions: version, extraMounts, autoTrimMinutes, memoryPressureReclaim
-expect(FirnVersion.current == "0.7.0", "Expected FirnVersion.current == 0.7.0, got \(FirnVersion.current)")
+expect(FirnVersion.current == "0.7.1", "Expected FirnVersion.current == 0.7.1, got \(FirnVersion.current)")
 expect(defaultCfg.autoTrimMinutes == 60 && defaultCfg.extraMounts.isEmpty && defaultCfg.memoryPressureReclaim, "Expected default autoTrimMinutes=60, empty extraMounts, and memoryPressureReclaim=true")
 
 var v07Cfg = FirnConfig()

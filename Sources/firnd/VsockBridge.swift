@@ -392,6 +392,15 @@ public final class VsockBridge {
                 Self.handleSSHAgentConnection(conn)
             }
         }
+        // One read-only UTC sample per guest connection, independent of networking and TLS.
+        runner.registerSocketListener(port: 2384) { conn in
+            spawnIOThread {
+                defer { withExtendedLifetime(conn) { conn.close() } }
+                var millis = Int64(Date().timeIntervalSince1970 * 1000).bigEndian
+                let sample = withUnsafeBytes(of: &millis) { Data($0) }
+                _ = writeAll(fd: conn.fileDescriptor, data: sample)
+            }
+        }
         // Port 2385: firnfs RPC & FSEvents invalidation stream -> firn-hostnet firnfs.sock.
         runner.registerSocketListener(port: 2385) { conn in
             spawnIOThread {

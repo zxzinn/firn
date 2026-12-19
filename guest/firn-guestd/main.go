@@ -623,6 +623,7 @@ func main() {
 	hostHome := flag.String("host-home", "", "Host home mount target")
 	fsMode := flag.String("fs-mode", "firnfs", "Host filesystem mount mode (firnfs|virtiofs)")
 	flag.Parse()
+	go maintainGuestClock()
 
 	cfg := loadGuestConfig(*configPath)
 	docker := NewDockerClient(*dockerSock)
