@@ -26,7 +26,10 @@ func syncGuestClock() error {
 		return err
 	}
 	defer conn.Close()
-	if err := conn.SetReadDeadline(start.Add(time.Second)); err != nil {
+	if err := conn.SetDeadline(start.Add(time.Second)); err != nil {
+		return err
+	}
+	if _, err := conn.Write([]byte{1}); err != nil {
 		return err
 	}
 	target, err := clockTarget(conn, start, time.Now)

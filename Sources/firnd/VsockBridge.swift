@@ -396,6 +396,11 @@ public final class VsockBridge {
         runner.registerSocketListener(port: 2384) { conn in
             spawnIOThread {
                 defer { withExtendedLifetime(conn) { conn.close() } }
+                // Wait for the guest to finish connecting before writing and closing.
+                let fd = conn.fileDescriptor
+                var timeout = timeval(tv_sec: 1, tv_usec: 0)
+                guard setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size)) == 0,
+                      Self.readExact(fd: fd, count: 1) == Data([1]) else { return }
                 var millis = Int64(Date().timeIntervalSince1970 * 1000).bigEndian
                 let sample = withUnsafeBytes(of: &millis) { Data($0) }
                 _ = writeAll(fd: conn.fileDescriptor, data: sample)
