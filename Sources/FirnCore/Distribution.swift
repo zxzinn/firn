@@ -3,7 +3,7 @@ import Foundation
 import MachO
 
 public enum FirnVersion {
-    public static let current = "0.7.0"
+    public static let current = "0.7.1"
     public static let githubRepo = "zxzinn/firn"
 
     public static func clean(_ raw: String) -> String {

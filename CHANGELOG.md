@@ -2,6 +2,11 @@
 
 All notable changes to Firn are documented in this file.
 
+## v0.7.1
+
+- Synchronize the Linux guest clock with macOS over vsock after host sleep. Install the matching host and Linux images and restart the VM.
+- Include the nested KVM and syslog support for Kata and the streamed image build from main.
+
 ## v0.7.0
 
 - **Track 1 — True Auto-Freeze, macOS Memory Pressure Guard & Worktree Orphan Cleanup**:

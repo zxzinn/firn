@@ -104,6 +104,10 @@ make e2e                                            # 完整 E2E 驗證（inotif
 | 零設定 Kubernetes 閉環（`firn k8s enable`, `load`, `services`） | `k3s v1.31.6+k3s1` 就緒並透過 `https://<svc>.<ns>.k8s.firn.local:8443` 直連叢集 Pod |
 | Linux Machine Clone 與 Buildx Rosetta（`make e2e`） | `firn machine clone` 保留根目錄與 `-home` 資料卷；`firn buildx setup` 支援 `linux/amd64` 建置與 Rosetta 執行（`uname -m == x86_64`） |
 
+### v0.7.1 虛擬機器校時
+
+Firn 每 10 秒透過 vsock 比對 macOS 與虛擬機器的時鐘。Mac 喚醒後若時差達 2 秒，系統會自動校正，離線也能運作。請一併更新主機程式和虛擬機器映像，再重新啟動 VM。校時會影響逾時判定與排程作業。
+
 ### v0.7.0 重點新功能與同機實測
 
 於同台 **Apple M5 Max** 工作站（背景同時運行 5–6 組 Compose 堆疊／33 個活躍容器）升級並實測 `v0.7.0`：

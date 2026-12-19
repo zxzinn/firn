@@ -104,6 +104,10 @@ make e2e                                            # Full E2E verification (ino
 | Zero-config k8s dev loop (`firn k8s enable`, `load`, `services`) | `k3s v1.31.6+k3s1` Ready + direct pod access via `https://<svc>.<ns>.k8s.firn.local:8443` |
 | Machine Clone & Buildx Rosetta (`make e2e`) | `firn machine clone` preserves root + `-home` volumes; `firn buildx setup` builds & runs `linux/amd64` (`uname -m == x86_64`) |
 
+### v0.7.1 Guest clock
+
+After Mac sleep, Firn checks the guest clock against macOS over vsock every 10 seconds. It corrects differences of at least two seconds without network access. Upgrade both the host binaries and guest images, then restart the VM. Clock adjustments affect time-sensitive work such as deadlines and scheduled jobs.
+
 ### v0.7.0 Highlights & Live Verification
 
 Live `v0.7.0` upgrades and verification on the same **Apple M5 Max** workstation (under active 5–6 Compose stacks / 33 running containers):
